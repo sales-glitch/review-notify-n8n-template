@@ -1,0 +1,439 @@
+{
+  "name": "DEMO - GBP Review Reply to WhatsApp Notify (template)",
+  "nodes": [
+    {
+      "id": "0a6b854b-a00d-4b64-bd42-92abae5eb149",
+      "name": "Every 30 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        96
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 30
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "7a4690a7-bd8f-45c3-960b-2f4e8073c28c",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        224,
+        96
+      ],
+      "parameters": {
+        "mode": "manual",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a1",
+              "name": "templateName",
+              "value": "YOUR_TEMPLATE_NAME",
+              "type": "string"
+            },
+            {
+              "id": "a2",
+              "name": "languageCode",
+              "value": "en",
+              "type": "string"
+            },
+            {
+              "id": "a3",
+              "name": "cutoff",
+              "value": "2026-01-01T00:00:00Z",
+              "type": "string"
+            },
+            {
+              "id": "a4",
+              "name": "testPhone",
+              "value": "9999999999",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": false
+      }
+    },
+    {
+      "id": "6d57e0b3-6506-4af8-bf0c-7bbe75c8db8d",
+      "name": "Sample Log (replace with Google Sheets Read)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        96
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const ids = ['review-already-notified-1'];\nreturn [{ json: { loggedIds: ids } }];"
+      }
+    },
+    {
+      "id": "53dc8d41-5317-44f5-bfac-fce8b83bf5ac",
+      "name": "Sample Clients (replace with Google Sheets Read)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        672,
+        96
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const rows = [\n  { Eligible: 'YES', 'Location ID': '1111111111', 'Account ID': '2222222222', Phone: '9000000001', Name: 'Demo Cafe', Owner: 'Asha', 'Tiny URL': 'https://example.com/r/demo1' },\n  { Eligible: 'NO', 'Location ID': '3333333333', 'Account ID': '2222222222', Phone: '9000000002', Name: 'Paused Client', Owner: 'Ravi', 'Tiny URL': '' }\n];\nreturn rows.map(r => ({ json: r }));"
+      }
+    },
+    {
+      "id": "2241a380-38aa-49eb-983e-054b413882f7",
+      "name": "Filter Clients",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        96
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const out = [];\nfor (const i of $input.all()) {\n  const r = i.json;\n  if (String(r.Eligible || '').trim().toUpperCase() !== 'YES') continue;\n  const loc = String(r['Location ID'] || '').trim();\n  const acc = String(r['Account ID'] || '').trim();\n  if (!loc || !acc) continue;\n  if (/e\\+/i.test(loc)) throw new Error('Location ID looks like scientific notation: ' + loc);\n  out.push({ json: { locationId: loc, accountId: acc, phone10: String(r.Phone || '').replace(/\\D/g, '').slice(-10), name: r.Name, owner: r.Owner, tiny: r['Tiny URL'] || '' } });\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "9b517823-01cd-4bb0-bbdc-dac3106f0e30",
+      "name": "Get Reviews (Google Business Profile API)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1120,
+        96
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "=https://mybusiness.googleapis.com/v4/accounts/{{ $json.accountId }}/locations/{{ $json.locationId }}/reviews",
+        "authentication": "none",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "orderBy",
+              "value": "updateTime desc"
+            },
+            {
+              "name": "pageSize",
+              "value": "10"
+            }
+          ]
+        },
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 500
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "3afa279e-6f24-4a50-8a9c-d232e993377f",
+      "name": "Pick Reviews to Notify",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        96
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const cfg = $('Config').first().json;\nif (!cfg.templateName || String(cfg.templateName).startsWith('YOUR_')) throw new Error('Set templateName in Config first');\nconst logged = new Set($('Sample Log (replace with Google Sheets Read)').first().json.loggedIds);\nconst clients = $('Filter Clients').all().map(i => i.json);\nconst cutoff = new Date(cfg.cutoff);\nif (isNaN(cutoff)) throw new Error('Invalid cutoff');\nconst runs = $input.all();\nconst out = [];\nconst seen = new Set();\nruns.forEach((run, idx) => {\n  const c = clients[idx];\n  if (!c || run.json.error) return;\n  for (const rv of (run.json.reviews || [])) {\n    const id = rv.reviewId;\n    if (!id || logged.has(id) || seen.has(id) || !rv.reviewReply) continue;\n    if (new Date(rv.createTime) < cutoff) continue;\n    seen.add(id);\n    out.push({ json: { reviewId: id, locationId: c.locationId, name: c.name, interaktBody: { countryCode: '+91', phoneNumber: cfg.testPhone || c.phone10, callbackData: id, type: 'Template', template: { name: cfg.templateName, languageCode: cfg.languageCode || 'en', bodyValues: [c.owner || c.name] } } } });\n  }\n});\nreturn out;"
+      }
+    },
+    {
+      "id": "2e48c13a-6c63-4613-a981-18ca92c569b7",
+      "name": "Send WhatsApp (DEMO - placeholder URL)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1568,
+        96
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "<__PLACEHOLDER_VALUE__Your WhatsApp API URL (e.g. Interakt message endpoint)__>",
+        "authentication": "none",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.interaktBody) }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 500
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "b08e5f07-6750-40f0-b500-1ace10840804",
+      "name": "Sent OK and not test?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        1792,
+        96
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ !$json.error && $json.result !== false && !String($('Config').first().json.testPhone || '').trim() }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "bf463ca2-0060-48a8-919e-7c4c2c95b05c",
+      "name": "Log Notified (Google Sheets)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2016,
+        0
+      ],
+      "parameters": {
+        "resource": "sheet",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Log"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "review_id": "={{ $('Pick Reviews to Notify').item.json.reviewId }}",
+            "location_id": "={{ $('Pick Reviews to Notify').item.json.locationId }}",
+            "business_name": "={{ $('Pick Reviews to Notify').item.json.name }}",
+            "notified_at": "={{ $now.setZone('Asia/Kolkata').toFormat('yyyy-MM-dd HH:mm:ss') }}",
+            "interakt_status": "sent"
+          },
+          "schema": [
+            {
+              "id": "review_id",
+              "displayName": "review_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "location_id",
+              "displayName": "location_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "business_name",
+              "displayName": "business_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "notified_at",
+              "displayName": "notified_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "interakt_status",
+              "displayName": "interakt_status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a6fbc4c4-ca3e-4566-99d0-71cb0fcc4dc5",
+      "name": "Not logged (failed or test)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2016,
+        192
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "c605cce5-ccb3-469d-8c9c-13b820b04ff1",
+      "name": "Sticky Note 165dcd4c",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        944,
+        192
+      ],
+      "parameters": {
+        "content": "## DEMO TEMPLATE\nSample data only. Replace the two Sample nodes with Google Sheets Read nodes, set Config, add your own credentials, then activate. testPhone set = test mode (nothing is logged)."
+      }
+    }
+  ],
+  "connections": {
+    "Every 30 min": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Sample Log (replace with Google Sheets Read)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sample Log (replace with Google Sheets Read)": {
+      "main": [
+        [
+          {
+            "node": "Sample Clients (replace with Google Sheets Read)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sample Clients (replace with Google Sheets Read)": {
+      "main": [
+        [
+          {
+            "node": "Filter Clients",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Clients": {
+      "main": [
+        [
+          {
+            "node": "Get Reviews (Google Business Profile API)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Reviews (Google Business Profile API)": {
+      "main": [
+        [
+          {
+            "node": "Pick Reviews to Notify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick Reviews to Notify": {
+      "main": [
+        [
+          {
+            "node": "Send WhatsApp (DEMO - placeholder URL)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send WhatsApp (DEMO - placeholder URL)": {
+      "main": [
+        [
+          {
+            "node": "Sent OK and not test?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sent OK and not test?": {
+      "main": [
+        [
+          {
+            "node": "Log Notified (Google Sheets)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Not logged (failed or test)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": true
+  }
+}
